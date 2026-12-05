@@ -3,7 +3,7 @@
   const ui = window.EorapPracticum;
   const attendance = window.EorapPracticumAttendance;
   const { el, layout, button, field, input, select, badge, panel, message, rpc, dateLabel, download, versionList,
-    formatMinutes, diaryMinutes, practiceStandards, confirmedPractice } = ui;
+    formatMinutes, diaryMinutes, practiceStandards, confirmedPractice, traineeTasks } = ui;
   const $ = id => document.getElementById(id);
   const box = $("trainee-content");
   const notice = $("trainee-notice");
@@ -175,8 +175,9 @@
   }
 
   function dueLabel(item, prefix) {
-    const time = el("time", dateLabel(item.due_at));
-    time.dateTime = item.due_at;
+    const valid = typeof item.due_at === "string" && Number.isFinite(Date.parse(item.due_at));
+    const time = el("time", valid ? dateLabel(item.due_at) : "확인 필요");
+    if (valid) time.dateTime = item.due_at;
     if (item.day) time.dataset.diaryDay = item.day;
     const label = el("span", null, "pr-muted");
     label.append(prefix, time);
@@ -221,7 +222,7 @@
     const label = item.day || item.title + (item.individual ? " · 개별 배정" : "");
     const card = el("article", null, "pr-card pr-row pr-between");
     const detail = layout("", el("p", title || label, "pr-card-title"),
-      dueLabel(item, "기한 "));
+      dueLabel(item, item.status === "changes" ? "기존 제출기한 " : "기한 "));
     const actions = layout("pr-row", badge(item.day && item.day > state.progress.today && !item.work_id ? "scheduled" : item.status));
     const writable = state.progress.can_write && (!item.day || item.day <= state.progress.today);
     if (item.work_id || writable) {
@@ -238,43 +239,47 @@
     timeZone: "Asia/Seoul", year: "numeric", month: "2-digit", day: "2-digit"
   });
 
-  function dueDays(item, today) {
-    const calendarDay = koreaDate.format(new Date(item.due_at));
-    return Math.round((Date.parse(calendarDay) - Date.parse(today)) / 86400000);
-  }
-
-  function urgentLabel(item, days) {
-    if (Date.parse(item.due_at) < Date.now() || days < 0) return "마감 지남";
-    if (days === 0) return "오늘 마감";
-    return "제출까지 " + days + "일";
-  }
-
   function showToday(items) {
     const { today, can_write: canWrite, target_minutes: target } = state.progress;
     const eligible = items.filter(item => !item.day || item.day <= today);
     const current = eligible.find(item => item.day === today);
-    const corrections = canWrite ? eligible.filter(item => item.status === "changes") : [];
-    const unfinished = canWrite ? eligible.filter(item => ["missing", "draft"].includes(item.status)) : [];
-    const urgent = unfinished.filter(item => item !== current && dueDays(item, today) <= 2);
-    const actions = [
-      ...corrections.map(item => workCard(item, (item.day ? item.day + " 실습일지" : item.title) + " · 보완 요청")),
-      ...(unfinished.includes(current) ? [workCard(current, "오늘 실습일지")] : []),
-      ...urgent.map(item => workCard(item, (item.day ? item.day + " 실습일지" : item.title) +
-        " · " + urgentLabel(item, dueDays(item, today))))
+    const tasks = traineeTasks(eligible, today, canWrite);
+    const groupLabels = [
+      ["overdue", "제출기한 경과"], ["corrections", "보완 요청"],
+      ["today", "오늘 작성·제출"], ["soon", "2일 이내 마감"], ["unknown", "제출기한 확인 필요"]
     ];
-    const { days, minutes: confirmed, shortfall } = confirmedPractice(eligible, today);
+    const actions = [];
+    const counts = groupLabels.map(([key, label]) => [label, tasks[key].length]);
+    const taskGroups = [];
+    for (const [key, label] of groupLabels) {
+      if (!tasks[key].length) continue;
+      const cards = tasks[key].map(({item}) => workCard(item, item === current ? "오늘 실습일지" : undefined));
+      actions.push(...cards);
+      taskGroups.push(el("h3", label + " (" + cards.length + "건)"), ...cards);
+    }
+    const later = tasks.later.map(({item}) => workCard(item));
+    if (later.length) {
+      const more = el("details", null, "pr-detail");
+      more.append(el("summary", "이후 작성·제출 " + later.length + "건"), ...later);
+      taskGroups.push(more);
+      actions.push(...later);
+    }
+    const taskSummary = counts.filter(([,count]) => count > 0).map(([label,count]) => label + " " + count + "건");
+    if (later.length) taskSummary.push("이후 " + later.length + "건");
+    const { days, minutes: confirmed, shortfall, checkDays, targetMinutes } = confirmedPractice(eligible, today, target);
     const awaiting = eligible.filter(item => item.day && item.status === "submitted")
       .reduce((total, item) => total + (item.minutes ?? 0), 0);
     const time = panel(el("h2", "내 실습시간"), el("p", "확인 " + formatMinutes(confirmed) +
-      " / 차수 목표 " + formatMinutes(target), "pr-time-total"));
+      " / 적용 목표 " + formatMinutes(targetMinutes), "pr-time-total"));
     const meter = el("progress", null, "pr-time-meter");
-    meter.max = target;
-    meter.value = Math.min(confirmed, target);
+    meter.max = targetMinutes;
+    meter.value = Math.min(confirmed, targetMinutes);
     meter.setAttribute("aria-label", "목표 대비 확인된 실습시간");
     time.append(meter,
       el("p", "지도자 확인 " + days + "일 · 공식 최소 기준 " + practiceStandards.days + "일과 "
         + formatMinutes(practiceStandards.minutes), "pr-muted"),
-      el("p", shortfall ? "공식 기준까지 " + shortfall : "최소 일수·시간에 도달했습니다. 이수 여부는 실습기관에서 확인합니다.", "pr-note"));
+      el("p", shortfall ? "적용 기준 점검: " + shortfall : "최소 일수·적용 목표시간에 도달했습니다. 이수 여부는 실습기관에서 확인합니다.", "pr-note"));
+    if (checkDays) time.append(el("p", "일별 시간 또는 중복 기록 확인 필요: " + checkDays + "일. 실습지도자와 확인해 주세요.", "pr-alert"));
     if (awaiting) time.append(el("p", "검토 대기 " + formatMinutes(awaiting), "pr-muted"));
     const timeNote = confirmed > 0 ? encouragementNote("time") : null;
     if (timeNote) time.append(timeNote);
@@ -283,7 +288,6 @@
       ["보고서 제출", eligible.filter(i => !i.day && i.version > 0).length + " / " + eligible.filter(i => !i.day).length + "건"],
       ["보완 요청", eligible.filter(i => i.status === "changes").length + "건"]
     ];
-    const future = unfinished.filter(item => !item.day && !urgent.includes(item)).slice(0, 4);
     return [
       ...(attendance ? [attendance.studentPanel({
         db: state.db, person: state.person.id, day: today, todayView: true,
@@ -295,13 +299,15 @@
           return inProgress ? encouragementNote("attendance") : null;
         }
       })] : []),
-      panel(el("h2", "지금 할 일"), ...(actions.length ? actions : [el("p", "지금 처리할 제출·보완 항목이 없습니다.", "pr-muted")])),
+      panel(el("h2", "지금 할 일"),
+        el("p", !canWrite ? "현재 조회만 가능합니다. 작성 가능 여부는 기관 담당자에게 확인해 주세요." :
+          taskSummary.length ? taskSummary.join(" · ") : "지금 처리할 제출·보완 항목이 없습니다.", "pr-note"),
+        ...taskGroups),
       ...(current && !actions.some(card => card.dataset.diaryDay === today)
         ? [panel(el("h2", "오늘의 실습일지"), workCard(current))] : []),
       time,
       panel(el("h2", "내 제출 현황"), layout("pr-grid", ...stats.map(([title, value]) =>
-        layout("pr-stat", el("span", title), el("strong", value))))),
-      ...(future.length ? [panel(el("h2", "예정된 보고서"), ...future.map(item => workCard(item)))] : [])
+        layout("pr-stat", el("span", title), el("strong", value)))))
     ];
   }
 

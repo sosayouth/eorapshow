@@ -1,7 +1,7 @@
 (() => {
   "use strict";
   const { el, layout, button, field, input, select, badge, panel, message, rpc, dateLabel, versionList,
-    printBundle, showPrint, formatMinutes, practiceStandards, confirmedPractice } = window.EorapPracticum;
+    printBundle, showPrint, formatMinutes, practiceStandards, confirmedPractice, plannedPractice, reviewQueue, cohortOverview } = window.EorapPracticum;
   const names = {
     missing: "미작성", draft: "임시저장", submitted: "검토 대기",
     changes: "보완 요청", reviewed: "검토 완료", scheduled: "예정"
@@ -158,6 +158,7 @@
     }
     function render() {
       const tabs = [["progress", "일지·보고서 검토"]];
+      if (state.board.can_manage) tabs.unshift(["overview", "차수 운영현황"]);
       if (state.board.can_manage) tabs.push(["prepare", "실습 준비"], ["access", "실습생 등록·계정"],
         ["calendar", "실습일·일지 마감"], ["reports", "제출할 보고서 설정"]);
       if (state.board.can_manage && attendance) tabs.push(["attendance", "출석·퇴근 기록"]);
@@ -178,11 +179,56 @@
         if (state.tab === key) item.setAttribute("aria-current", "page");
         nav.append(item);
       });
-      const view = { progress, prepare, access, calendar, reports, closeout,
+      const view = { overview, progress, prepare, access, calendar, reports, closeout,
         attendance: () => attendance.managerPanel({ db, cohort, table, roster: state.board.roster,
           institution: centers.find(([id]) => id === cohort.institution_id)?.[1], selection: attendanceSelection })
       }[state.tab];
       body.replaceChildren(nav, view());
+    }
+
+    function overview() {
+      const data = cohortOverview({...state.board, end_date:cohort.end_date}, cohort.target_hours * 60);
+      if (!data) return panel(el("p", "운영현황 조회 권한이 없습니다.", "pr-muted"));
+      const pct = (n,d) => d > 0 ? (n/d*100).toFixed(1) + "%" : "—";
+      const go = (tab, learner = "", filter = "") => {
+        Object.assign(state,{tab, learner, kind:"", filter, reviewOnly:false, page:0});
+        render();
+        heading.focus();
+      };
+      const stats = [
+        ["계정 연결", data.connected + " / " + data.learners + "명"],
+        ["지도자 미지정", data.reviewerMissing + "명"],
+        ["개인별 목표시간 달성률", pct(data.cappedMinutes,data.targetMinutes)],
+        ["개인별 부족시간 합계", formatMinutes(data.shortfallMinutes)],
+        ["제출 이력 비율", pct(data.submitted,data.expected)],
+        ["검토 완료 비율", pct(data.reviewed,data.expected)],
+        ["검토대기 / 장기대기", data.pending + " / " + data.longWait + "건"],
+        ["확인 필요 실습생", data.needsReview + "명"]
+      ];
+      const summary = panel(el("h3","차수 운영현황"),
+        el("p","조회 시점의 등록 자료 기준입니다. 제출·검토 비율의 분모는 당일까지 등록된 일지와 배정 보고서이며, 초과 실습시간은 다른 실습생의 부족시간을 상쇄하지 않습니다.", "pr-muted"),
+        layout("pr-grid",...stats.map(([title,value])=>layout("pr-stat",el("span",title),el("strong",value)))),
+        el("p","시간·일수 수치 기준 도달 " + data.numericReached + " / " + data.learners +
+          "명 · 기한 경과 " + data.overdue + "건 · 보완 요청 " + data.changes + "건", "pr-note"),
+        layout("pr-row",button("현황 새로고침",event=>run(fetchBoard,event.currentTarget)),
+          button("계정·지도자 관리",()=>go("access")),button("전체 검토대기",()=>go("progress","","submitted")),
+          button("실습 마감 점검",()=>go("closeout")),
+          ...(attendance ? [button("출결·정정 확인",()=>go("attendance"))] : [])));
+      const priority = panel(el("h3","실습생별 확인사항"),
+        el("p","확인사항이 많은 실습생부터 표시합니다. 진행 중인 실습의 목표시간 미달 자체는 이상으로 분류하지 않습니다. 출결 및 공식 행정증빙은 별도 확인이 필요합니다.", "pr-muted"));
+      const flagged = data.rows.filter(row=>row.flags.length);
+      if (flagged.length) priority.append(table(["실습생","확인 시간 / 목표","확인사항","업무"],flagged,row=>[
+        row.person.name,formatMinutes(row.totals.minutes)+" / "+formatMinutes(row.totals.targetMinutes),
+        row.flags.join(" · "),button("진행 상황 보기",()=>go("progress",row.person.id))
+      ]));
+      else priority.append(el("p",data.learners ? "현재 집계 기준에서 별도 확인사항이 없습니다." : "등록된 실습생이 없습니다.", "pr-muted"));
+      const workload = panel(el("h3","지도자별 검토대기"),
+        el("p","실습생의 지정 지도자 기준 배정 건수입니다. 공동 검토권한이나 실제 개인별 처리 실적을 뜻하지 않습니다. 72시간은 내부 점검용 안내 기준입니다.", "pr-muted"));
+      if(data.reviewers.length) workload.append(table(["지도자","배정 실습생","검토대기","72시간 이상","제출시각 확인"],data.reviewers,row=>[
+        row.name,row.learners+"명",row.pending+"건",row.longWait+"건",row.unknownWait+"건"
+      ]));
+      else workload.append(el("p","배정된 실습생이 없습니다.","pr-muted"));
+      return layout("",summary,priority,workload);
     }
 
     function prepare() {
@@ -208,7 +254,7 @@
       for (const item of items) learnerItems.get(item.person_id)?.push(item);
       const rows = roster.map(person => {
         const records = learnerItems.get(person.id);
-        const totals = confirmedPractice(records, today);
+        const totals = confirmedPractice(records, today, cohort.target_hours * 60);
         const outstanding = records.filter(item => (!item.day || item.day <= today) && item.status !== "reviewed").length;
         return { person, totals, outstanding };
       });
@@ -216,7 +262,7 @@
       guide.href = "./index.html#official";
       const controls = layout("pr-row", guide);
       const summary = panel(el("h3", "실습생별 마감 확인"),
-        el("p", minimumLabel + " 검토 완료 일지에 기록된 일수와 시간을 모았습니다.", "pr-note"),
+        el("p", minimumLabel + " 차수 적용 목표: " + formatMinutes(Math.max(practiceStandards.minutes, (cohort.target_hours || 0) * 60)) + ". 검토 완료 일지에 기록된 일수와 시간을 모았습니다.", "pr-note"),
         el("p", "하루 인정시간은 원칙적으로 4~8시간입니다. 범위를 벗어나거나 시간이 비어 있는 기록은 운영계획과 대조해 주세요.", "pr-muted"),
         controls);
       if (!rows.length) {
@@ -225,7 +271,7 @@
       }
 
       const status = ({ shortfall, checkDays }) =>
-        [shortfall, checkDays ? "일별 시간 확인 " + checkDays + "일" : ""].filter(Boolean).join(" · ") || "최소 일수·시간 도달";
+        [shortfall, checkDays ? "일별 시간 확인 " + checkDays + "일" : ""].filter(Boolean).join(" · ") || "최소 일수·적용 목표시간 도달";
       summary.append(table(
         ["실습생", "확인 일수", "확인 시간", "기준 점검", "미완료 일지·보고서", "기록"],
         rows, ({ person, totals, outstanding }) => [
@@ -248,6 +294,41 @@
           record);
         showPrint(layout("pr-print-only", sheet));
       }, event.currentTarget)));
+      const selected = select(rows.map(row=>[row.person.id,row.person.name]),rows[0].person.id);
+      const findings = el("div");
+      findings.setAttribute("aria-live","polite");
+      let request = 0;
+      selected.addEventListener("change",()=>{request++;findings.replaceChildren();});
+      const inspect = button("출결·일지·보고서 교차점검",event=>run(async()=>{
+        const token=++request;
+        const person=selected.value;
+        const snapshot=state.board;
+        findings.replaceChildren(el("p","선택한 실습생의 출결기록을 확인 중입니다.","pr-muted"));
+        try {
+          const report=await rpc(db,"attendance_report",{p_cohort:cohort.id,p_person:person});
+          if(token!==request||selected.value!==person||state.board!==snapshot||!findings.isConnected)return;
+          const audit=window.EorapAttendanceAudit;
+          if(!audit?.crossCheck)throw new Error("교차점검 기능을 불러오지 못했습니다. 화면을 새로고침해 주세요.");
+          const result=audit.crossCheck(report,{items:learnerItems.get(person),days:snapshot.days,today:snapshot.today,targetHours:cohort.target_hours});
+          if(!result.available){findings.replaceChildren(el("p",result.reason,"pr-alert"));return;}
+          const stats=result.reportStats;
+          const resultPanel=panel(el("h4","개인별 교차점검 결과"),
+            el("p","등록 실습일 "+result.expectedDays+"일 · 출결 조회일 "+result.attendanceDays+"일 · 확인 필요 "+result.flaggedDays+"일"),
+            el("p","미완료 일지 "+result.diaryOutstanding+"건 · 보고서 "+stats.reviewed+" / "+stats.total+"건 검토 완료"),
+            el("p","보고서 미작성·임시저장 "+stats.missing+"건 · 검토대기 "+stats.pending+"건 · 보완 요청 "+stats.changes+"건","pr-muted"),
+            el("p",result.needsVerification?"추가 확인이 필요합니다.":"현재 조회 자료의 교차점검에서 추가 경고가 없습니다.",result.needsVerification?"pr-alert":"pr-note"),
+            el("p","보고서 미배정·출결 조회 범위 부족도 확인 대상입니다. 현재 조회 결과는 공식 이수 확정이나 행정 처리 승인으로 저장되지 않습니다.","pr-muted"));
+          if(!stats.total)resultPanel.append(el("p","배정된 보고서가 없습니다. 차수 운영계획을 확인해 주세요.","pr-note"));
+          if(result.issues.length)resultPanel.append(table(["실습일","확인사항"],result.issues,issue=>[issue.day||"날짜 확인",issue.label]));
+          findings.replaceChildren(resultPanel);
+        } catch(error) {
+          if(token!==request||!findings.isConnected)return;
+          findings.replaceChildren(el("p","교차점검을 완료하지 못했습니다. 출결 설정·조회 권한 및 연결 상태를 확인하고 다시 시도해 주세요.","pr-alert"));
+        }
+      },event.currentTarget));
+      summary.append(panel(el("h3","출결·일지·보고서 교차점검"),
+        el("p","실습생을 선택하여 조회할 때만 기존 출석부 RPC를 호출합니다. 출결 설정 이전 기록이나 조회 실패는 정상으로 판정하지 않습니다.","pr-muted"),
+        field("교차점검 대상 실습생",selected),inspect,findings));
       summary.append(el("p", "종료 처리 후 평가서 발송일, 공식 이력 등록일, 확인서 발급일을 점검표에 기재할 수 있습니다.", "pr-muted"));
       if (window.EorapCloseout) summary.append(window.EorapCloseout.mount({ db, cohort, rows }));
       return summary;
@@ -283,7 +364,13 @@
         ["보완 요청", due.filter(i => i.status === "changes").length + "건"],
         ["검토 완료", due.filter(i => i.status === "reviewed").length + "건"]
       ];
+      const queue = reviewQueue(relevant);
+      const queueByWork = new Map(queue.entries.map(entry => [entry.item.work_id, entry]));
       const matching = relevant.filter(i => !state.filter || rowStatus(i, today) === state.filter);
+      if (state.filter === "submitted") {
+        const rank = new Map(queue.entries.map((entry,index) => [entry.item.work_id,index]));
+        matching.sort((a,b) => (rank.get(a.work_id) ?? Infinity) - (rank.get(b.work_id) ?? Infinity));
+      }
       const size = 30;
       const count = Math.ceil(matching.length / size);
       state.page = Math.min(state.page, Math.max(0, count - 1));
@@ -294,6 +381,18 @@
         mineLabel,
         layout("pr-grid", ...stats.map(([title, value]) =>
           layout("pr-stat", el("span", title), el("strong", value)))));
+      const queueStats = [["검토 가능 대기", queue.total + "건"], ["72시간 이상 대기", queue.longWait + "건"],
+        ["재제출", queue.resubmitted + "건"], ["대상 실습생", queue.learners + "명"]];
+      const queuePanel = panel(el("h4", "나의 검토 업무"),
+        el("p", "현재 실습생·종류 조회 조건 기준입니다. 대기기간은 최신 제출시각부터 계산하며, 72시간은 내부 점검용 안내 기준입니다.", "pr-muted"),
+        layout("pr-grid", ...queueStats.map(([title,value]) => layout("pr-stat", el("span",title), el("strong",value)))),
+        button("내 검토대기 전체 보기", () => {
+          Object.assign(state, {learner:"", kind:"", filter:"submitted", reviewOnly:true, page:0});
+          render();
+          heading.focus();
+        }, state.filter === "submitted" && state.reviewOnly && !state.learner && !state.kind));
+      if (queue.unknown) queuePanel.append(el("p", "제출시각 확인 필요 " + queue.unknown + "건", "pr-note"));
+      content.append(queuePanel);
       if (state.learner && items.some(item => item.person_id === state.learner && item.can_review)) {
         content.append(layout("pr-row pr-print-actions", button("일지·보고서 모아 인쇄", event => run(async () => {
           say("선택한 실습생의 제출본과 첨부 PDF를 준비하고 있습니다.");
@@ -310,11 +409,20 @@
             : "이 차수에 배정된 실습생이 없습니다.", "pr-muted"));
         return content;
       }
-      content.append(table(["실습생", "일지·보고서", "기한", "상태", "제출본"], shown, item => [
+      content.append(table(["실습생", "일지·보고서", "기한", "상태", "최근 제출·대기", "제출본"], shown, item => [
         item.person_name,
         item.day ? item.day + " 일지" : item.title + (item.individual ? " · 개별" : ""),
         dateLabel(item.due_at),
         layout("pr-row", badge(rowStatus(item, today)), ...(item.late ? [el("small", "제출 당시 기한 후")] : [])),
+        (() => {
+          const entry = queueByWork.get(item.work_id);
+          if (!entry) return "—";
+          const wait = entry.waitHours === null ? "제출시각 확인 필요" : entry.waitHours < 1 ? "1시간 미만 대기"
+            : Math.floor(entry.waitHours / 24) + "일 " + (entry.waitHours % 24) + "시간 대기";
+          return layout("", el("span", entry.submitted === null ? "—" : dateLabel(item.submitted_at)),
+            el("small", wait + (entry.longWait ? " · 장기대기" : ""), entry.longWait ? "pr-alert" : "pr-muted"),
+            ...(entry.resubmitted ? [el("small", "재제출 · " + item.version + "차")] : []));
+        })(),
         item.can_review ? button(item.status === "submitted" ? "검토하기" : "이력 보기", event =>
           run(() => open(item.work_id), event.currentTarget), item.status === "submitted") : "—"
       ]));
@@ -716,18 +824,19 @@
       deadlineForm.append(layout("pr-grid", field("실습일로부터 며칠 뒤", delay),
         field("일지 마감 시각 (한국시간)", time)), deadlineSubmit);
 
-      const plannedDays = days.filter(day => !day.cancelled).length;
-      const dayNote = "저장된 실습일 " + plannedDays + "일 · 최소 " + practiceStandards.days + "일";
-      const scheduleExample = plannedDays
-        ? "저장된 실습일을 하루 8시간으로 운영할 경우 총 " + formatMinutes(plannedDays * 8 * 60) + "입니다."
-        : "예를 들어 하루 8시간씩 15일을 운영하면 총 120시간입니다.";
+      const plan = plannedPractice(days, cohort.target_hours * 60);
+      const dayNote = "저장된 실습일 " + plan.days + "일 · 적용 목표 " + formatMinutes(plan.targetMinutes)
+        + " · 하루 최대 8시간 기준 필요 " + plan.requiredDays + "일";
+      const capacityNote = "하루 최대 인정시간 기준 예상 상한: " + formatMinutes(plan.capacityMinutes);
+      const capacityStatus = plan.missingDays || plan.missingMinutes
+        ? "현재 일정으로는 적용 기준 충족이 어렵습니다. 최소 " + plan.missingDays + "일 추가 · 시간 상한 " + formatMinutes(plan.missingMinutes) + " 부족"
+        : "등록된 일수의 시간 상한은 적용 기준을 충족합니다. 실제 인정시간은 별도로 확인해야 합니다.";
       const schedule = panel(el("h3", "실습일 등록"),
         el("p", "센터 운영일인 화~토요일을 기준으로 채우거나, 실제 일정을 직접 입력할 수 있습니다.", "pr-muted"),
-        el("p", plannedDays < practiceStandards.days
-          ? dayNote + " · " + (practiceStandards.days - plannedDays) + "일 추가 필요" : dayNote,
-          plannedDays < practiceStandards.days ? "pr-alert" : "pr-note"),
-        el("p", scheduleExample + " 휴게시간을 빼고 실제 예정시간이 " + formatMinutes(practiceStandards.minutes)
-          + " 이상인지 확인해 주세요.", "pr-muted"),
+        el("p", dayNote, "pr-note"),
+        el("p", capacityNote, "pr-muted"),
+        el("p", capacityStatus, plan.missingDays || plan.missingMinutes ? "pr-alert" : "pr-note"),
+        el("p", "일정 상한은 이수 판정이 아닙니다. 휴게시간을 제외한 실제 실습시간과 지도자 검토를 확인해 주세요.", "pr-muted"),
         dateForm);
       const settings = panel(el("h3", "일지 마감 기준"),
         el("p", "기본은 실습일 7일 뒤 오후 6시입니다. 0일은 실습일 당일을 뜻합니다. 기준을 바꾸면 이 차수에 등록된 실습일에도 적용됩니다.", "pr-muted"),

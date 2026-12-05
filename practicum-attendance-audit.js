@@ -74,5 +74,54 @@
       numericallyClear:meetsNumbers&&issues.length===0
     });
   }
-  window.EorapAttendanceAudit=Object.freeze({reconcile,labels,standard});
+  // Cross-check two read-only snapshots for the selected learner; never imply official completion.
+  function crossCheck(report, {items, days, today, targetHours=130}={}) {
+    if (!Array.isArray(report?.rows) || !Array.isArray(items) || !Array.isArray(days) ||
+        typeof today !== "string" || report.today !== today) {
+      return {available:false,reason:"조회 자료 또는 기준일이 일치하지 않습니다. 운영현황을 새로고침해 주세요."};
+    }
+    const expected = new Set(days.filter(d=>d && !d.cancelled && typeof d.day==="string" && d.day<=today).map(d=>d.day));
+    const diary = new Map();
+    const reports = items.filter(i=>i && !i.day);
+    for (const item of items) {
+      if (!item?.day || item.day>today) continue;
+      if (!diary.has(item.day)) diary.set(item.day,[]);
+      diary.get(item.day).push(item);
+    }
+    const byDate=new Map();
+    for (const row of report.rows) {
+      if (!row || typeof row.day!=="string" || row.day>today) continue;
+      if (!byDate.has(row.day)) byDate.set(row.day,[]);
+      byDate.get(row.day).push(row);
+    }
+    const issues=[];
+    const add=(day,label)=>issues.push({day,label});
+    const audit=reconcile(report,{targetHours});
+    for(const issue of audit.issues)add(issue.day,issue.label);
+    for(const day of new Set([...expected,...diary.keys(),...byDate.keys()])) {
+      const records=diary.get(day)||[];
+      const rows=byDate.get(day)||[];
+      if (expected.has(day)&&!rows.length) add(day,"출결 조회 범위 누락·출결 설정 확인");
+      if (expected.has(day)&&!records.length) add(day,"실습일지 배정 또는 조회 범위 확인");
+      if (!expected.has(day)) add(day,"등록된 유효 실습일 범위와 불일치");
+      if (records.length>1) add(day,"일지 목록 동일 날짜 중복");
+      if (records.length===1&&rows.length===1) {
+        const item=records[0],value=rows[0].minutes;
+        if (item.status==="reviewed") {
+          if (!Number.isInteger(item.minutes)||item.minutes<0||value!==item.minutes)
+            add(day,"검토 완료 일지시간과 출결 조회의 인정시간 불일치");
+        } else if(value!==null&&value!==undefined) add(day,"일지 검토상태와 출결 조회의 인정시간 불일치");
+      }
+    }
+    const reportStats={total:reports.length,missing:reports.filter(i=>["missing","draft"].includes(i.status)).length,
+      pending:reports.filter(i=>i.status==="submitted").length,changes:reports.filter(i=>i.status==="changes").length,
+      reviewed:reports.filter(i=>i.status==="reviewed").length};
+    reportStats.outstanding=reportStats.total-reportStats.reviewed;
+    const diaryOutstanding=[...diary.values()].flat().filter(i=>i.status!=="reviewed").length;
+    return {available:true,expectedDays:expected.size,attendanceDays:byDate.size,diaryOutstanding,
+      reportStats,audit,issues,flaggedDays:new Set(issues.map(i=>i.day)).size,
+      needsVerification:!expected.size||!byDate.size||!reports.length||issues.length>0||diaryOutstanding>0||
+        reportStats.outstanding>0||!audit.numericallyClear};
+  }
+  window.EorapAttendanceAudit=Object.freeze({reconcile,labels,standard,crossCheck});
 })();

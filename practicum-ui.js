@@ -96,7 +96,63 @@
 
   const practiceStandards = Object.freeze({ days: 15, minutes: 130 * 60, minDayMinutes: 4 * 60, maxDayMinutes: 8 * 60 });
 
-  function confirmedPractice(items, today) {
+  function effectiveTargetMinutes(targetMinutes) {
+    return Number.isSafeInteger(targetMinutes) && targetMinutes > 0
+      ? Math.max(practiceStandards.minutes, targetMinutes) : practiceStandards.minutes;
+  }
+  function plannedPractice(days, targetMinutes) {
+    const goalMinutes = effectiveTargetMinutes(targetMinutes);
+    const unique = new Set((Array.isArray(days) ? days : []).filter(day => day && !day.cancelled && typeof day.day === "string" && /^\d{4}-\d{2}-\d{2}$/.test(day.day)).map(day => day.day));
+    const count = unique.size;
+    const capacityMinutes = count * practiceStandards.maxDayMinutes;
+    const requiredDays = Math.max(practiceStandards.days, Math.ceil(goalMinutes / practiceStandards.maxDayMinutes));
+    return { days: count, targetMinutes: goalMinutes, capacityMinutes, requiredDays,
+      missingDays: Math.max(0, requiredDays - count), missingMinutes: Math.max(0, goalMinutes - capacityMinutes) };
+  }
+  const taskCalendar = new Intl.DateTimeFormat("sv-SE", {
+    timeZone: "Asia/Seoul", year: "numeric", month: "2-digit", day: "2-digit"
+  });
+  function traineeTasks(items, today, canWrite, now = Date.now()) {
+    const groups = { overdue: [], corrections: [], today: [], soon: [], later: [], unknown: [] };
+    if (!canWrite) return groups;
+    for (const item of Array.isArray(items) ? items : []) {
+      if (!item || (item.day && item.day > today) ||
+          !["missing", "draft", "changes"].includes(item.status)) continue;
+      const due = typeof item.due_at === "string" ? Date.parse(item.due_at) : NaN;
+      const days = Number.isFinite(due) ? Math.round((Date.parse(taskCalendar.format(new Date(due))) - Date.parse(today)) / 86400000) : NaN;
+      const group = item.status === "changes" ? "corrections"
+        : !Number.isFinite(days) ? "unknown"
+        : due <= now || days < 0 ? "overdue"
+        : item.day === today || days === 0 ? "today"
+        : days <= 2 ? "soon" : "later";
+      groups[group].push({item, due, days});
+    }
+    for (const entries of Object.values(groups)) entries.sort((a,b) =>
+      (Number.isFinite(a.due) ? a.due : Infinity) - (Number.isFinite(b.due) ? b.due : Infinity) ||
+      String(a.item.day || a.item.title || "").localeCompare(String(b.item.day || b.item.title || ""), "ko"));
+    return groups;
+  }
+
+  function reviewQueue(items, now = Date.now()) {
+    const pending = (Array.isArray(items) ? items : []).filter(item =>
+      item && item.status === "submitted" && item.can_review === true && item.work_id);
+    const entries = pending.map(item => {
+      const submitted = typeof item.submitted_at === "string" ? Date.parse(item.submitted_at) : NaN;
+      const valid = Number.isFinite(submitted) && Number.isFinite(now) && submitted <= now;
+      const waitHours = valid ? Math.floor((now - submitted) / 3600000) : null;
+      return { item, submitted: valid ? submitted : null, waitHours,
+        longWait: waitHours !== null && waitHours >= 72, resubmitted: Number.isInteger(item.version) && item.version > 1 };
+    });
+    entries.sort((a,b) => (a.submitted ?? Infinity) - (b.submitted ?? Infinity) ||
+      String(a.item.work_id).localeCompare(String(b.item.work_id)));
+    return { entries, total: entries.length, longWait: entries.filter(e => e.longWait).length,
+      resubmitted: entries.filter(e => e.resubmitted).length,
+      unknown: entries.filter(e => e.waitHours === null).length,
+      learners: new Set(entries.map(e => e.item.person_id).filter(Boolean)).size };
+  }
+
+  function confirmedPractice(items, today, targetMinutes = practiceStandards.minutes) {
+    const goalMinutes = effectiveTargetMinutes(targetMinutes);
     const dates = new Map();
     for (const item of items) {
       if (item.status !== "reviewed" || !item.day || item.day > today) continue;
@@ -123,7 +179,7 @@
       if (value < practiceStandards.minDayMinutes || value > practiceStandards.maxDayMinutes) checkDays += 1;
     }
     const missingDays = Math.max(0, practiceStandards.days - days);
-    const missingMinutes = Math.max(0, practiceStandards.minutes - minutes);
+    const missingMinutes = Math.max(0, goalMinutes - minutes);
     const missing = [
       ...(missingDays ? [missingDays + "일"] : []),
       ...(missingMinutes ? [formatMinutes(missingMinutes)] : [])
@@ -132,7 +188,81 @@
       ...(missing.length ? [missing.join(" · ") + " 부족"] : []),
       ...(duplicateDays ? ["중복 검토 완료 실습일 " + duplicateDays + "일 확인"] : [])
     ].join(" · ");
-    return { days, minutes, checkDays, duplicateDays, shortfall };
+    return { days, minutes, checkDays, duplicateDays, shortfall, targetMinutes: goalMinutes };
+  }
+
+  // Read-only summary of the cohort board, not a certification or a cross-institution query.
+  function cohortOverview(board, targetMinutes, now = Date.now()) {
+    if (board?.can_manage !== true) return null;
+    const today = board.today;
+    const roster = Array.isArray(board.roster) ? board.roster.filter(person => person?.id) : [];
+    const people = new Map(roster.map(person => [person.id, { person, items: [] }]));
+    const goal = effectiveTargetMinutes(targetMinutes);
+    for (const item of Array.isArray(board.items) ? board.items : []) {
+      if (item && (!item.day || item.day <= today)) people.get(item.person_id)?.items.push(item);
+    }
+    const summary = { learners: people.size, connected: 0, reviewerMissing: 0,
+      confirmedMinutes: 0, cappedMinutes: 0, targetMinutes: goal * people.size,
+      shortfallMinutes: 0, numericReached: 0, needsReview: 0, overdue: 0,
+      submitted: 0, expected: 0, reviewed: 0, pending: 0, changes: 0, longWait: 0, rows: [], reviewers: [] };
+    const reviewers = new Map();
+    for (const {person, items} of people.values()) {
+      const totals = confirmedPractice(items, today, goal);
+      const submitted = items.filter(item => item.version > 0).length;
+      const reviewed = items.filter(item => item.status === "reviewed").length;
+      const pendingItems = items.filter(item => item.status === "submitted");
+      const changes = items.filter(item => item.status === "changes").length;
+      const overdue = items.filter(item => ["missing","draft"].includes(item.status) &&
+        typeof item.due_at === "string" && Number.isFinite(Date.parse(item.due_at)) && Date.parse(item.due_at) <= now).length;
+      const longWait = pendingItems.filter(item => typeof item.submitted_at === "string" &&
+        Number.isFinite(Date.parse(item.submitted_at)) && now - Date.parse(item.submitted_at) >= 72 * 3600000).length;
+      const unknownWait = pendingItems.filter(item => typeof item.submitted_at !== "string" ||
+        !Number.isFinite(Date.parse(item.submitted_at)) || Date.parse(item.submitted_at) > now).length;
+      const remaining = Math.max(0, goal - totals.minutes);
+      const reached = !totals.shortfall && totals.checkDays === 0;
+      const flags = [
+        ...(person.account !== "active" ? ["계정 연결 확인"] : []),
+        ...(!person.reviewer_id ? ["지도자 미지정"] : []),
+        ...(overdue ? ["기한 경과 " + overdue + "건"] : []),
+        ...(changes ? ["보완 요청 " + changes + "건"] : []),
+        ...(longWait ? ["장기 검토대기 " + longWait + "건"] : []),
+        ...(unknownWait ? ["제출시각 확인 " + unknownWait + "건"] : []),
+        ...(totals.checkDays ? ["일별 기록 확인 " + totals.checkDays + "일"] : []),
+        ...(!items.length ? ["실습자료 배정 확인"] : []),
+        ...(board.today >= board.end_date && !reached ? ["종료일 기준 실습시간 확인"] : [])
+      ];
+      const row = {person, totals, submitted, reviewed, pending:pendingItems.length, changes, overdue, longWait, unknownWait,
+        expected:items.length, remaining, reached, flags};
+      summary.rows.push(row);
+      summary.connected += person.account === "active" ? 1 : 0;
+      summary.reviewerMissing += person.reviewer_id ? 0 : 1;
+      summary.confirmedMinutes += totals.minutes;
+      summary.cappedMinutes += Math.min(goal,totals.minutes);
+      summary.shortfallMinutes += remaining;
+      summary.numericReached += reached ? 1 : 0;
+      summary.needsReview += flags.length ? 1 : 0;
+      summary.expected += items.length;
+      summary.submitted += submitted;
+      summary.reviewed += reviewed;
+      summary.pending += pendingItems.length;
+      summary.changes += changes;
+      summary.overdue += overdue;
+      summary.longWait += longWait;
+      const key = person.reviewer_id || "";
+      if (!reviewers.has(key)) reviewers.set(key,{id:key, name:person.reviewer_name ||
+        (Array.isArray(board.reviewers) ? board.reviewers.find(r=>r.id===key)?.label : null) ||
+        (key ? "지정된 지도자" : "미지정"), learners:0, pending:0, longWait:0, unknownWait:0});
+      const reviewer = reviewers.get(key);
+      reviewer.learners += 1;
+      reviewer.pending += pendingItems.length;
+      reviewer.longWait += longWait;
+      reviewer.unknownWait += unknownWait;
+    }
+    summary.rows.sort((a,b) => b.flags.length-a.flags.length || b.overdue-a.overdue ||
+      b.longWait-a.longWait || String(a.person.name).localeCompare(String(b.person.name),"ko"));
+    summary.reviewers = [...reviewers.values()].sort((a,b)=>b.pending-a.pending || b.longWait-a.longWait ||
+      String(a.name).localeCompare(String(b.name),"ko"));
+    return summary;
   }
 
   function diaryMinutes(start, end, rest) {
@@ -380,5 +510,5 @@
     });
     return section;
   }
-  window.EorapPracticum = { labels, el, layout, button, field, input, select, badge, panel, message, rpc, dateLabel, download, versionList, formatMinutes, diaryMinutes, printBundle, showPrint, practiceStandards, confirmedPractice };
+  window.EorapPracticum = { labels, el, layout, button, field, input, select, badge, panel, message, rpc, dateLabel, download, versionList, formatMinutes, diaryMinutes, printBundle, showPrint, practiceStandards, confirmedPractice, plannedPractice, traineeTasks, reviewQueue, cohortOverview };
 })();

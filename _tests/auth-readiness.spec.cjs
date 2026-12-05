@@ -105,7 +105,7 @@ test("public deployment smoke derives the trainee/admin cache references from th
   assert.match(workflow,/grep -Fq "\$expected_admin_ref"/);
   assert.doesNotMatch(workflow,/grep -Fq 'trainee\.js\?v=18'/);
   const currentHtml=fs.readFileSync(path.resolve(__dirname,"..","trainee.html"),"utf8");
-  assert.match(currentHtml,/trainee\.js\?v=19/);
+  assert.match(currentHtml,/trainee\.js\?v=20/);
 });
 
 

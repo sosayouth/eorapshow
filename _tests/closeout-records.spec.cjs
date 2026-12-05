@@ -64,7 +64,7 @@ test("UI does not silently save without deployed server RPC, or issue a trainee 
  const html=fs.readFileSync(path.join(root,"admin.html"),"utf8");
  const review=fs.readFileSync(path.join(root,"practicum-review.js"),"utf8");
  assert.match(html,/practicum-closeout\.js\?v=1/);
- assert.match(html,/practicum-review\.js\?v=12/);
+ assert.match(html,/practicum-review\.js\?v=13/);
  assert.ok(html.indexOf("practicum-closeout.js")<html.indexOf("practicum-review.js"));
  assert.match(review,/EorapCloseout\.mount\(\{ db, cohort, rows \}\)/);
  assert.match(source,/PGRST202/);
